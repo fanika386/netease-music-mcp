@@ -130,26 +130,37 @@ def daily_recommend(params):
     return {"recommendations": output}
 
 def list_my_playlists(params):
-    """List all playlists of the logged-in user."""
+    """List all playlists of the logged-in user, paging through every page."""
     uid_result = netease_request('/api/w/nuser/account/get', method='GET')
     if not uid_result or uid_result.get('code') != 200:
         return {"error": "Failed to get user info"}
     uid = uid_result.get('account', {}).get('id')
     if not uid:
         return {"error": "Cannot determine user ID"}
-    result = netease_request(f'/api/user/playlist?uid={uid}&limit=50&offset=0', method='GET')
-    if not result or result.get('code') != 200:
-        return {"error": "Failed to get playlists"}
-    playlists = result.get('playlist', [])
+    playlists = []
+    offset = 0
+    while True:
+        result = netease_request(f'/api/user/playlist?uid={uid}&limit=50&offset={offset}', method='GET')
+        if not result or result.get('code') != 200:
+            if offset == 0:
+                return {"error": "Failed to get playlists"}
+            break
+        page = result.get('playlist', [])
+        playlists.extend(page)
+        if not page or not result.get('more', True) or len(page) < 50:
+            break
+        offset += len(page)
+        if offset >= 1000:
+            break
     output = []
     for p in playlists:
         owner = "mine" if p.get('creator', {}).get('userId') == uid else "collected"
         desc = f" | {p.get('description', '')[:30]}" if p.get('description') else ""
         output.append(f"ID:{p['id']} | {p['name']} | {p.get('trackCount', 0)} songs ({owner}){desc}")
-    return {"playlists": output}
+    return {"playlists": output, "count": len(output)}
 
 def get_playlist_songs(params):
-    """Get all songs in a playlist."""
+    """Get all songs in a playlist, fetching every track by ID in batches."""
     pid = params.get('playlist_id')
     if not pid:
         return {"error": "playlist_id required"}
@@ -158,11 +169,24 @@ def get_playlist_songs(params):
         return {"error": "Failed to get playlist", "detail": result}
     playlist = result.get('playlist', {})
     tracks = playlist.get('tracks', [])
+    track_ids = [t['id'] for t in playlist.get('trackIds', [])]
+    if not track_ids:
+        track_ids = [t['id'] for t in tracks]
+    if len(tracks) < len(track_ids):
+        # playlist/detail only embeds part of the track list; fetch the rest by ID
+        by_id = {t['id']: t for t in tracks}
+        for i in range(0, len(track_ids), 50):
+            batch = track_ids[i:i + 50]
+            detail = netease_request('/api/v3/song/detail', data={'c': json.dumps([{'id': int(s)} for s in batch])})
+            if detail and detail.get('code') == 200:
+                for s in detail.get('songs', []):
+                    by_id[s['id']] = s
+        tracks = [by_id[tid] for tid in track_ids if tid in by_id]
     output = []
     for i, t in enumerate(tracks, 1):
-        artists = ', '.join(a['name'] for a in t.get('ar', []))
+        artists = ', '.join(a['name'] for a in t.get('ar', t.get('artists', [])))
         output.append(f"{i}. {t['name']} - {artists} (ID:{t['id']})")
-    return {"name": playlist.get('name'), "songs": output}
+    return {"name": playlist.get('name'), "total": len(track_ids), "songs": output}
 
 def create_playlist(params):
     """Create a new playlist."""
@@ -341,8 +365,11 @@ def get_liked_songs(params):
     result = netease_request(f'/api/song/like/get?uid={uid}', method='GET')
     if not result or result.get('code') != 200:
         return {"error": "Failed to get liked songs", "detail": result}
-    ids = result.get('ids', [])
-    return {"count": len(ids), "song_ids": ids[:200], "note": f"Showing first 200 of {len(ids)} liked songs" if len(ids) > 200 else None}
+    all_ids = result.get('ids', [])
+    limit = int(params.get('limit', 0))
+    shown = all_ids if limit <= 0 else all_ids[:limit]
+    note = f"Showing first {limit} of {len(all_ids)} liked songs" if 0 < limit < len(all_ids) else None
+    return {"count": len(all_ids), "song_ids": shown, "note": note}
 
 
 
@@ -383,7 +410,7 @@ TOOLS = [
     {"name": "get_personal_fm", "description": "Get personal FM recommendations (algorithmically curated).",
      "inputSchema": {"type": "object", "properties": {}}},
     {"name": "get_liked_songs", "description": "Get all liked (red-heart) song IDs for the current user.",
-     "inputSchema": {"type": "object", "properties": {}}},
+     "inputSchema": {"type": "object", "properties": {"limit": {"type": "integer", "description": "Max number of IDs to return (default: all)"}}}},
 ]
 
 def get_user_level(params):
